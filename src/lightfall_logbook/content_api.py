@@ -205,10 +205,12 @@ class ContentController(Controller):
             if include_retracted:
                 entry["retracted"] = item.current_revision is None
             items.append(entry)
-        key: list[Any] = [(i["type"], i["name"], i["revision"], i["sha256"],
-                           i.get("retracted")) for i in items]
         if include_retracted:
+            key: list[Any] = [(i["type"], i["name"], i["revision"], i["sha256"],
+                               i["retracted"]) for i in items]
             key.insert(0, "include_retracted")  # never equal to the plain listing's ETag
+        else:  # keep the plain listing's ETag as it always was: no refetch at deploy
+            key = [(i["type"], i["name"], i["revision"], i["sha256"]) for i in items]
         etag = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
         if request.headers.get("If-None-Match") == etag:
             return Response(content=b"", status_code=304, headers={"ETag": etag})

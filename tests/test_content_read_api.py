@@ -175,3 +175,13 @@ async def test_plain_listing_unchanged_and_etag_differs(env):
     stale = await tc.get(f"{BASE}/{BR}/content", params={"include_retracted": 1},
                          headers={**ALICE, "If-None-Match": plain.headers["ETag"]})
     assert stale.status_code == 200
+
+
+async def test_plain_listing_etag_is_the_pre_retracted_formula(env):
+    import hashlib, json
+    tc, factory, store = env
+    await seed_revision(factory, store, BR, "plan", "live", make_bundle({"a.py": b"1"}))
+    plain = await tc.get(f"{BASE}/{BR}/content", headers=ALICE)
+    key = [(i["type"], i["name"], i["revision"], i["sha256"]) for i in plain.json()["items"]]
+    old = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+    assert plain.headers["ETag"] == old and plain.json()["etag"] == old
