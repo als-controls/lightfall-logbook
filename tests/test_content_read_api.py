@@ -128,3 +128,39 @@ async def test_download_streams_same_bytes_and_headers(env):
     assert r.headers["content-type"].startswith("application/zip")
     assert r.headers["X-Content-SHA256"] == hashlib.sha256(data).hexdigest()
     assert int(r.headers["content-length"]) == len(data)
+
+
+async def test_listing_include_retracted(env):
+    tc, factory, store = env
+    await seed_revision(factory, store, BR, "plan", "live", make_bundle({"a.py": b"1"}))
+    await seed_revision(factory, store, BR, "skill", "gone", make_bundle({"SKILL.md": b"x"}),
+                        current=False)
+    v2 = await seed_revision(factory, store, BR, "skill", "gone",
+                             make_bundle({"SKILL.md": b"y"}), current=False)
+    r = await tc.get(f"{BASE}/{BR}/content", params={"include_retracted": 1}, headers=ALICE)
+    assert r.status_code == 200
+    items = {i["name"]: i for i in r.json()["items"]}
+    assert items["live"]["retracted"] is False
+    gone = items["gone"]
+    assert gone["retracted"] is True and gone["revision"] == v2
+    for key in ("sha256", "size", "published_by", "published_at", "author", "file_count",
+                "uncompressed_size"):
+        assert key in gone
+    again = await tc.get(f"{BASE}/{BR}/content", params={"include_retracted": 1},
+                         headers={**ALICE, "If-None-Match": r.headers["ETag"]})
+    assert again.status_code == 304
+
+
+async def test_plain_listing_unchanged_and_etag_differs(env):
+    tc, factory, store = env
+    await seed_revision(factory, store, BR, "plan", "live", make_bundle({"a.py": b"1"}))
+    await seed_revision(factory, store, BR, "skill", "gone", make_bundle({"SKILL.md": b"x"}),
+                        current=False)
+    plain = await tc.get(f"{BASE}/{BR}/content", headers=ALICE)
+    full = await tc.get(f"{BASE}/{BR}/content", params={"include_retracted": 1}, headers=ALICE)
+    assert [i["name"] for i in plain.json()["items"]] == ["live"]
+    assert all("retracted" not in i for i in plain.json()["items"])
+    assert plain.headers["ETag"] != full.headers["ETag"]
+    stale = await tc.get(f"{BASE}/{BR}/content", params={"include_retracted": 1},
+                         headers={**ALICE, "If-None-Match": plain.headers["ETag"]})
+    assert stale.status_code == 200

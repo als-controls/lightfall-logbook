@@ -82,6 +82,12 @@ it checks the bytes' sha256 and compressed size and the uploader's declared size
 Listing and history entries carry the publisher's declared `file_count` and
 `uncompressed_size` (null if not declared); clients enforce them when unpacking.
 
+`GET .../content?include_retracted=1` also lists retracted items, each with `"retracted": true`
+and its last revision's record (current items get `"retracted": false`); its ETag differs from the
+plain listing's. `retract` and `restore` accept `If-Match: <revision>` (or `none` for an item that
+is currently retracted) and answer 412 `changed since you looked: current revision is N` if the
+item has moved; a malformed value is 422. Without the header they behave as before.
+
 `type` is `plan`, `plugin`, `agent` or `skill`; user scopes are refused. Limits come from the
 optional `[content]` table in `SCOPES_CONFIG` (see `deploy/scopes.example.toml`); admins of the
 target scope are exempt from all but `hard_max_bundle_bytes`. Changes publish

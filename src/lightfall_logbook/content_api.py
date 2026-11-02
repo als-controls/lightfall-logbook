@@ -26,7 +26,7 @@ from litestar.handlers import BaseRouteHandler
 from litestar.params import Body
 from litestar.response import File
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -140,6 +140,25 @@ def _check_item(type_: str, name: str) -> None:
         raise _unprocessable(f"invalid content name {name!r}")
 
 
+def _check_if_match(request: Request, item: ContentItemRow) -> None:
+    """Honour ``If-Match: <revision>|none`` against the item's current revision (412 if stale)."""
+    header = request.headers.get("If-Match")
+    if header is None:
+        return
+    text = header.strip().strip('"')
+    if text.lower() == "none":
+        expected = None
+    else:
+        try:
+            expected = int(text)
+        except ValueError:
+            raise _unprocessable("If-Match must be a revision number or 'none'") from None
+    if item.current_revision != expected:
+        now = "none" if item.current_revision is None else item.current_revision
+        raise HTTPException(status_code=412,
+                            detail=f"changed since you looked: current revision is {now}")
+
+
 def _revision_record(rev: ContentRevisionRow) -> dict[str, Any]:
     declared = rev.manifest or {}  # the publisher's word; clients enforce it when unpacking
     return {"revision": rev.id, "sha256": rev.sha256, "size": rev.size,
@@ -160,19 +179,37 @@ class ContentController(Controller):
     path = "/logbook/scopes/{scope_id:str}/content"
 
     @get("/")
-    async def list_content(self, scope_id: str, request: Request,
-                           db_session: AsyncSession) -> Response[Any]:
+    async def list_content(self, scope_id: str, request: Request, db_session: AsyncSession,
+                           include_retracted: int = 0) -> Response[Any]:
+        """Current items; ``include_retracted=1`` adds retracted ones (last revision, flagged)."""
         _caller(request)  # signed in
         scope = str((await _target(request, db_session, scope_id))[0])
-        q = (select(ContentItemRow, ContentRevisionRow)
-             .join(ContentRevisionRow, ContentRevisionRow.id == ContentItemRow.current_revision)
-             .where(ContentItemRow.scope == scope)
-             .order_by(ContentItemRow.type, ContentItemRow.name))
-        items = [{"type": item.type, "name": item.name, **_revision_record(rev)}
-                 for item, rev in (await db_session.execute(q)).all()]
-        etag = hashlib.sha256(json.dumps(
-            [(i["type"], i["name"], i["revision"], i["sha256"]) for i in items]
-        ).encode()).hexdigest()[:16]
+        if include_retracted:
+            newest = (select(func.max(ContentRevisionRow.id))
+                      .where(ContentRevisionRow.scope == ContentItemRow.scope,
+                             ContentRevisionRow.type == ContentItemRow.type,
+                             ContentRevisionRow.name == ContentItemRow.name)
+                      .correlate(ContentItemRow).scalar_subquery())
+            q = (select(ContentItemRow, ContentRevisionRow)
+                 .join(ContentRevisionRow, ContentRevisionRow.id ==
+                       func.coalesce(ContentItemRow.current_revision, newest)))
+        else:
+            q = (select(ContentItemRow, ContentRevisionRow)
+                 .join(ContentRevisionRow,
+                       ContentRevisionRow.id == ContentItemRow.current_revision))
+        q = q.where(ContentItemRow.scope == scope).order_by(ContentItemRow.type,
+                                                            ContentItemRow.name)
+        items = []
+        for item, rev in (await db_session.execute(q)).all():
+            entry = {"type": item.type, "name": item.name, **_revision_record(rev)}
+            if include_retracted:
+                entry["retracted"] = item.current_revision is None
+            items.append(entry)
+        key: list[Any] = [(i["type"], i["name"], i["revision"], i["sha256"],
+                           i.get("retracted")) for i in items]
+        if include_retracted:
+            key.insert(0, "include_retracted")  # never equal to the plain listing's ETag
+        etag = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
         if request.headers.get("If-None-Match") == etag:
             return Response(content=b"", status_code=304, headers={"ETag": etag})
         return Response(content={"scope": scope, "items": items, "etag": etag},
@@ -327,6 +364,7 @@ class ContentController(Controller):
         """Take an item down; its revisions stay in history."""
         actor, scope, item = await self._maintainer_item(request, db_session, scope_id,
                                                          type_, name)
+        _check_if_match(request, item)
         return await self._point(request, db_session, actor, scope, type_, name, item,
                                  None, "retract")
 
@@ -336,6 +374,7 @@ class ContentController(Controller):
         """Make one of this item's earlier revisions current again."""
         actor, scope, item = await self._maintainer_item(request, db_session, scope_id,
                                                          type_, name)
+        _check_if_match(request, item)
         rev = await db_session.get(ContentRevisionRow, data.revision)
         if rev is None or (rev.scope, rev.type, rev.name) != (scope, type_, name):
             raise _unprocessable(f"revision {data.revision} is not a revision of this item")

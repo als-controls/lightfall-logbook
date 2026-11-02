@@ -113,3 +113,42 @@ async def test_audit_shape_publish_retract_restore(make_env):
     r1, r2 = {"revision": 1, "sha256": s1}, {"revision": 2, "sha256": s2}
     assert rows == [("publish", None, r1), ("publish", r1, r2),
                     ("retract", r2, None), ("restore", None, r1)]
+
+
+async def test_if_match_match_succeeds(make_env):
+    tc, _, _ = await make_env()
+    await publish(tc, MAINT, make_bundle({"a.py": b"1"}))
+    r = await tc.post(f"{ITEM}/retract", headers={**MAINT, "If-Match": "1"})
+    assert r.status_code == 200 and r.json()["revision"] is None
+    r = await tc.post(f"{ITEM}/restore", json={"revision": 1},
+                      headers={**MAINT, "If-Match": "none"})
+    assert r.status_code == 200 and r.json()["revision"] == 1
+
+
+async def test_if_match_mismatch_is_412(make_env):
+    tc, _, _ = await make_env()
+    await publish(tc, MAINT, make_bundle({"a.py": b"1"}))
+    await publish(tc, MAINT, make_bundle({"a.py": b"2"}))
+    r = await tc.post(f"{ITEM}/retract", headers={**MAINT, "If-Match": "1"})
+    assert r.status_code == 412
+    assert r.json()["detail"] == "changed since you looked: current revision is 2"
+    r = await tc.post(f"{ITEM}/restore", json={"revision": 1},
+                      headers={**MAINT, "If-Match": "none"})
+    assert r.status_code == 412
+    assert r.json()["detail"] == "changed since you looked: current revision is 2"
+    # nothing moved
+    items = (await tc.get(f"/logbook/scopes/{BR}/content", headers=ALICE)).json()["items"]
+    assert items[0]["revision"] == 2
+    assert (await tc.post(f"{ITEM}/retract", headers={**MAINT, "If-Match": "x"})).status_code == 422
+
+
+async def test_if_match_none_for_retracted(make_env):
+    tc, _, _ = await make_env()
+    await publish(tc, MAINT, make_bundle({"a.py": b"1"}))
+    await tc.post(f"{ITEM}/retract", headers=MAINT)
+    r = await tc.post(f"{ITEM}/restore", json={"revision": 1}, headers={**MAINT, "If-Match": "1"})
+    assert r.status_code == 412
+    assert r.json()["detail"] == "changed since you looked: current revision is none"
+    r = await tc.post(f"{ITEM}/restore", json={"revision": 1},
+                      headers={**MAINT, "If-Match": "none"})
+    assert r.status_code == 200
