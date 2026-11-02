@@ -117,3 +117,14 @@ async def test_listing_and_history_include_declared_counts(env):
     assert (items["old"]["file_count"], items["old"]["uncompressed_size"]) == (None, None)
     hist = (await tc.get(f"{BASE}/{BR}/content/plugin/xas_tools/history", headers=ALICE)).json()
     assert (hist[0]["file_count"], hist[0]["uncompressed_size"]) == (3, 1234)
+
+
+async def test_download_streams_same_bytes_and_headers(env):
+    tc, factory, store = env
+    data = make_bundle({"big.bin": bytes(range(256)) * 4096})
+    await seed_revision(factory, store, BR, "plan", "p", data)
+    r = await tc.get(f"{BASE}/{BR}/content/plan/p/bundle", headers=ALICE)
+    assert r.status_code == 200 and r.content == data
+    assert r.headers["content-type"].startswith("application/zip")
+    assert r.headers["X-Content-SHA256"] == hashlib.sha256(data).hexdigest()
+    assert int(r.headers["content-length"]) == len(data)

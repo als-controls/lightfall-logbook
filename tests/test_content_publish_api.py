@@ -189,20 +189,20 @@ async def test_concurrent_publish_one_wins(env, monkeypatch):
     """Another worker moves the item's pointer between our read and our update: 409."""
     tc, _, factory = env
     await publish(tc, MAINT, make_bundle({"a.py": b"base"}))
-    store = tc.app.state.bundle_store
-    real_put = store.put
+    from lightfall_logbook import content_api
+    real_is_agent = content_api._is_agent
 
-    def racing_put(data):
-        sha = real_put(data)
+    # Called after the item's pointer was read and before our revision is flushed.
+    def racing_is_agent(request):
         import sqlite3
         with sqlite3.connect(str(factory.kw["bind"].url.database)) as conn:
             conn.execute("UPDATE content_items SET current_revision = 99 "
                          "WHERE name = 'xafs_scan'")
-        return sha
+        return real_is_agent(request)
 
-    monkeypatch.setattr(store, "put", racing_put)
+    monkeypatch.setattr(content_api, "_is_agent", racing_is_agent)
     r = await publish(tc, MAINT, make_bundle({"a.py": b"mine"}))
-    assert r.status_code == 409
+    assert r.status_code == 409, r.text
     async with factory() as s:
         item = await s.get(ContentItemRow, (BR, "plan", "xafs_scan"))
         assert item.current_revision == 99          # the other writer's value stands
@@ -255,3 +255,11 @@ async def test_body_over_cap_has_friendly_text(make_env):
         r = await publish(tc, ADMIN, data)
         assert r.status_code == 413
         assert r.json()["detail"] == "The bundle is larger than this server accepts (0.00191 MB)."
+
+
+async def test_refused_publish_leaves_nothing_in_the_store(env):
+    tc, _, factory = env
+    r = await publish(tc, MAINT, make_bundle({"a.py": b"x"}), sha256="0" * 64)
+    assert r.status_code == 422
+    store_root = tc.app.state.bundle_store._root
+    assert [p for p in store_root.rglob("*") if p.is_file()] == []

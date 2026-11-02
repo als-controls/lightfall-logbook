@@ -3,7 +3,7 @@ import hashlib
 
 import pytest
 
-from lightfall_logbook.bundle_store import BundleStore
+from lightfall_logbook.bundle_store import BundleStore, BundleTooLarge
 from lightfall_logbook.scoped_config import ContentPolicy, parse_scoped_config
 
 
@@ -53,3 +53,54 @@ def test_bundle_store_rejects_non_hash_names(tmp_path, bad):
         store.get(bad)
     with pytest.raises(ValueError):
         store.exists(bad)
+
+
+def _leftovers(root):
+    return [p for p in root.rglob("*") if p.is_file()]
+
+
+async def test_put_stream_hashes_and_places_file(tmp_path):
+    store = BundleStore(tmp_path)
+    data = b"abc" * 1000
+
+    async def gen():
+        for i in range(0, len(data), 700):
+            yield data[i:i + 700]
+
+    sha, size = await store.put_stream(gen(), max_bytes=10_000)
+    assert (sha, size) == (hashlib.sha256(data).hexdigest(), len(data))
+    assert store.path(sha) == tmp_path / sha[:2] / sha
+    assert store.get(sha) == data
+    assert _leftovers(tmp_path) == [store.path(sha)]
+    sha2, _ = await store.put_stream([data], max_bytes=10_000)  # sync iterable, same bytes
+    assert sha2 == sha
+
+
+async def test_bad_sha_leaves_no_file(tmp_path):
+    store = BundleStore(tmp_path)
+
+    def refuse(sha, size):
+        raise RuntimeError("sha doesn't match")
+
+    with pytest.raises(RuntimeError):
+        await store.put_stream([b"data"], max_bytes=100, check=refuse)
+    assert _leftovers(tmp_path) == []
+
+
+async def test_oversize_leaves_no_file(tmp_path):
+    store = BundleStore(tmp_path)
+    with pytest.raises(BundleTooLarge):
+        await store.put_stream([b"x" * 60, b"x" * 60], max_bytes=100)
+    assert _leftovers(tmp_path) == []
+
+
+async def test_interrupted_upload_leaves_no_file(tmp_path):
+    store = BundleStore(tmp_path)
+
+    async def gen():
+        yield b"first half"
+        raise ConnectionError("client went away")
+
+    with pytest.raises(ConnectionError):
+        await store.put_stream(gen(), max_bytes=100)
+    assert _leftovers(tmp_path) == []

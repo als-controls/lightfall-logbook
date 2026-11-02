@@ -9,9 +9,14 @@ import hashlib
 import os
 import re
 import tempfile
+from collections.abc import AsyncIterable, Callable, Iterable
 from pathlib import Path
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+class BundleTooLarge(Exception):
+    """A streamed bundle exceeded the byte cap."""
 
 
 class BundleStore:
@@ -40,6 +45,49 @@ class BundleStore:
             Path(tmp).unlink(missing_ok=True)
             raise
         return sha256
+
+    def path(self, sha256: str) -> Path:
+        """Where the bundle with this hash lives (it may not exist)."""
+        return self._path(sha256)
+
+    async def put_stream(self, chunks: AsyncIterable[bytes] | Iterable[bytes], *,
+                         max_bytes: int,
+                         check: Callable[[str, int], None] | None = None) -> tuple[str, int]:
+        """Stream ``chunks`` into a temp file in the store, hashing as it goes.
+
+        Returns ``(sha256, size)``. ``check(sha256, size)`` runs before the file is moved
+        into place and may raise to refuse it. Exceeding ``max_bytes`` raises
+        ``BundleTooLarge``. On any error or refusal nothing is left in the store.
+        """
+        fd, tmp = tempfile.mkstemp(dir=self._root, suffix=".tmp")
+        try:
+            digest = hashlib.sha256()
+            size = 0
+            with os.fdopen(fd, "wb") as fh:
+                if hasattr(chunks, "__aiter__"):
+                    async for chunk in chunks:
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise BundleTooLarge(max_bytes)
+                        digest.update(chunk)
+                        fh.write(chunk)
+                else:
+                    for chunk in chunks:
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise BundleTooLarge(max_bytes)
+                        digest.update(chunk)
+                        fh.write(chunk)
+            sha256 = digest.hexdigest()
+            if check is not None:
+                check(sha256, size)
+            path = self._path(sha256)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(tmp, path)  # atomic: readers see the whole file or none
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+        return sha256, size
 
     def get(self, sha256: str) -> bytes:
         return self._path(sha256).read_bytes()

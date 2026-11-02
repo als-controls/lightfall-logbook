@@ -24,12 +24,13 @@ from litestar.exceptions import (
 from litestar.exceptions.http_exceptions import RequestEntityTooLarge
 from litestar.handlers import BaseRouteHandler
 from litestar.params import Body
+from litestar.response import File
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from lightfall_logbook.bundle_store import BundleStore
+from lightfall_logbook.bundle_store import BundleStore, BundleTooLarge
 from lightfall_logbook.scoped_api import (
     _caller,
     _cfg,
@@ -87,6 +88,9 @@ def _size_cap_text(hard_max: int) -> str:
 
 def _conflict() -> HTTPException:
     return HTTPException(status_code=409, detail="changed concurrently; retry")
+
+
+_CHUNK = 1024 * 1024
 
 
 def _store(request: Request) -> BundleStore:
@@ -176,7 +180,7 @@ class ContentController(Controller):
 
     @get("/{type_:str}/{name:str}/bundle")
     async def download(self, scope_id: str, type_: str, name: str, request: Request,
-                       db_session: AsyncSession, revision: int | None = None) -> Response[bytes]:
+                       db_session: AsyncSession, revision: int | None = None) -> File:
         _caller(request)
         scope = str((await _target(request, db_session, scope_id))[0])
         _check_item(type_, name)
@@ -187,13 +191,12 @@ class ContentController(Controller):
         rev = await db_session.get(ContentRevisionRow, rev_id)
         if rev is None or (rev.scope, rev.type, rev.name) != (scope, type_, name):
             raise NotFoundException(f"No revision {rev_id} of {type_} {name!r} at {scope}")
-        try:
-            data = _store(request).get(rev.sha256)
-        except FileNotFoundError:
+        store = _store(request)
+        if not store.exists(rev.sha256):
             raise NotFoundException(
-                f"Bundle for revision {rev_id} is missing from the server's store") from None
-        return Response(content=data, media_type="application/zip",
-                        headers={"X-Content-SHA256": rev.sha256})
+                f"Bundle for revision {rev_id} is missing from the server's store")
+        return File(path=store.path(rev.sha256), media_type="application/zip",
+                    headers={"X-Content-SHA256": rev.sha256})
 
     @get("/{type_:str}/{name:str}/history")
     async def history(self, scope_id: str, type_: str, name: str, request: Request,
@@ -235,28 +238,34 @@ class ContentController(Controller):
         upload = data.get("bundle")
         if not isinstance(upload, UploadFile):
             raise _unprocessable("missing bundle file")
-        content = await upload.read()
-        size = len(content)
-        if size > cfg.content.hard_max_bundle_bytes:
-            raise _too_large(_size_cap_text(cfg.content.hard_max_bundle_bytes))
-        sha256 = hashlib.sha256(content).hexdigest()
-        if sha256 != manifest.sha256:
-            raise _unprocessable("bundle sha256 doesn't match the manifest")
-        if not role_at_least(role, "admin"):
-            _check_policy(cfg.content, size, manifest)
+
+        async def chunks():
+            while chunk := await upload.read(_CHUNK):
+                yield chunk
+
+        def check(sha: str, size: int) -> None:
+            if sha != manifest.sha256:
+                raise _unprocessable("bundle sha256 doesn't match the manifest")
+            if not role_at_least(role, "admin"):
+                _check_policy(cfg.content, size, manifest)
+
+        # Streamed into a temp file; moved into the store only once the checks pass.
+        try:
+            sha256, size = await _store(request).put_stream(
+                chunks(), max_bytes=cfg.content.hard_max_bundle_bytes, check=check)
+        except BundleTooLarge:
+            raise _too_large(_size_cap_text(cfg.content.hard_max_bundle_bytes)) from None
 
         item = await db_session.get(ContentItemRow, (scope, type_, name))
         base = item.current_revision if item is not None else None
         if base is not None:
             current = await db_session.get(ContentRevisionRow, base)
             if current is not None and current.sha256 == sha256:
-                # A retry after a lost response: nothing new to record. Still store the
-                # bytes (a no-op when present), so re-publishing repairs a lost file.
-                _store(request).put(content)
+                # A retry after a lost response: nothing new to record. The bytes were
+                # stored above (a no-op when present), so re-publishing repairs a lost file.
                 return Response(content=_publish_record(scope, type_, name, current),
                                 status_code=200)
 
-        _store(request).put(content)
         rev = ContentRevisionRow(
             scope=scope, type=type_, name=name, sha256=sha256, size=size,
             manifest=manifest.model_dump(), published_by=actor, author=manifest.author,
