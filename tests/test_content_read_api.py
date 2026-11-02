@@ -151,6 +151,17 @@ async def test_listing_include_retracted(env):
     assert again.status_code == 304
 
 
+async def test_listing_marks_include_retracted(env):
+    # Lets a client tell "nothing retracted here" from a server that ignores the flag.
+    tc, factory, store = env
+    full = await tc.get(f"{BASE}/{BR}/content", params={"include_retracted": 1},
+                        headers=ALICE)
+    assert full.status_code == 200
+    assert full.json()["include_retracted"] is True and full.json()["items"] == []
+    plain = await tc.get(f"{BASE}/{BR}/content", headers=ALICE)
+    assert "include_retracted" not in plain.json()
+
+
 async def test_plain_listing_unchanged_and_etag_differs(env):
     tc, factory, store = env
     await seed_revision(factory, store, BR, "plan", "live", make_bundle({"a.py": b"1"}))

@@ -212,8 +212,11 @@ class ContentController(Controller):
         etag = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
         if request.headers.get("If-None-Match") == etag:
             return Response(content=b"", status_code=304, headers={"ETag": etag})
-        return Response(content={"scope": scope, "items": items, "etag": etag},
-                        headers={"ETag": etag})
+        body: dict[str, Any] = {"scope": scope, "items": items, "etag": etag}
+        if include_retracted:
+            # Tells a client this server honoured the flag, even when ``items`` is empty.
+            body["include_retracted"] = True
+        return Response(content=body, headers={"ETag": etag})
 
     @get("/{type_:str}/{name:str}/bundle")
     async def download(self, scope_id: str, type_: str, name: str, request: Request,
