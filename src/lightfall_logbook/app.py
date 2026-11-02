@@ -155,6 +155,7 @@ def create_app(
     app.state.bundle_store = BundleStore(
         Path(os.environ.get("CONTENT_STORAGE_DIR", "./content_bundles")))
     app.state.logbook_events = event_publisher
+    app.state.session_factory = session_factory
     app.state.scoped_config = scoped_config
     return app
 

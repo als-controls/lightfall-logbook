@@ -13,9 +13,16 @@ from typing import Any
 
 from lightfall_settings import role_at_least, role_on
 from litestar import Controller, Request, Response, get, post
+from litestar.connection import ASGIConnection
 from litestar.datastructures import UploadFile
 from litestar.enums import RequestEncodingType
-from litestar.exceptions import HTTPException, NotFoundException, PermissionDeniedException
+from litestar.exceptions import (
+    HTTPException,
+    NotFoundException,
+    PermissionDeniedException,
+)
+from litestar.exceptions.http_exceptions import RequestEntityTooLarge
+from litestar.handlers import BaseRouteHandler
 from litestar.params import Body
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import select, update
@@ -74,6 +81,10 @@ def _too_large(detail: str) -> HTTPException:
     return HTTPException(status_code=413, detail=detail)
 
 
+def _size_cap_text(hard_max: int) -> str:
+    return f"The bundle is larger than this server accepts ({hard_max / 2**20:.3g} MB)."
+
+
 def _conflict() -> HTTPException:
     return HTTPException(status_code=409, detail="changed concurrently; retry")
 
@@ -88,6 +99,24 @@ async def _target(request: Request, db_session: AsyncSession, scope_id: str):
     if scope.kind == "user":
         raise _unprocessable("content can't be stored at user scope")
     return scope, _chain(await _tree(request, db_session), scope)  # 404 for unknown scopes
+
+
+async def _maintainer_guard(connection: ASGIConnection, _handler: BaseRouteHandler) -> None:
+    """Refuse a publish from a non-maintainer before Litestar reads the multipart body.
+
+    Route guards run ahead of ``data`` resolution, so an operator's 400 MB upload gets a
+    403 without the server spooling any of it. It opens its own session: the ``db_session``
+    dependency is resolved together with the body, after the guards.
+    """
+    request = connection  # a Request for HTTP routes
+    scope_id = connection.path_params["scope_id"]
+    _check_item(connection.path_params["type_"], connection.path_params["name"])
+    _, groups = _caller(request)
+    async with request.app.state.session_factory() as session:
+        target, chain = await _target(request, session, scope_id)
+    role = role_on(target, chain, groups, _cfg(request).facility_grants)
+    if not role_at_least(role, "maintainer"):
+        raise PermissionDeniedException(f"maintainer role required on {target}")
 
 
 def _check_policy(policy: ContentPolicy, size: int, manifest: Manifest) -> None:
@@ -181,7 +210,7 @@ class ContentController(Controller):
                  "current": rev.id == item.current_revision}
                 for rev in (await db_session.execute(q)).scalars()]
 
-    @post("/{type_:str}/{name:str}", status_code=201)
+    @post("/{type_:str}/{name:str}", status_code=201, guards=[_maintainer_guard])
     async def publish(
         self, scope_id: str, type_: str, name: str, request: Request,
         db_session: AsyncSession,
@@ -209,8 +238,7 @@ class ContentController(Controller):
         content = await upload.read()
         size = len(content)
         if size > cfg.content.hard_max_bundle_bytes:
-            raise _too_large(f"hard_max_bundle_bytes is {cfg.content.hard_max_bundle_bytes}; "
-                             f"this bundle has {size}")
+            raise _too_large(_size_cap_text(cfg.content.hard_max_bundle_bytes))
         sha256 = hashlib.sha256(content).hexdigest()
         if sha256 != manifest.sha256:
             raise _unprocessable("bundle sha256 doesn't match the manifest")
@@ -329,5 +357,11 @@ async def _move_pointer(db_session: AsyncSession, scope: str, type_: str, name: 
 
 def content_controller(policy: ContentPolicy) -> type[ContentController]:
     """The controller with a body limit from this deployment's policy (admins included)."""
-    return type("ContentController", (ContentController,),
-                {"request_max_body_size": policy.hard_max_bundle_bytes + 64 * 1024})
+    def too_large(_request: Request, _exc: RequestEntityTooLarge) -> Response:
+        return Response({"status_code": 413, "detail": _size_cap_text(policy.hard_max_bundle_bytes)},
+                        status_code=413)
+
+    return type("ContentController", (ContentController,), {
+        "request_max_body_size": policy.hard_max_bundle_bytes + 64 * 1024,
+        "exception_handlers": {RequestEntityTooLarge: too_large},
+    })

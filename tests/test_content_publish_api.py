@@ -222,3 +222,36 @@ async def test_republishing_repairs_a_missing_bundle_file(env):
     got = await tc.get(URL.format(scope=BR, type="plan", name="xafs_scan") + "/bundle",
                        headers=ALICE)
     assert got.status_code == 200 and got.content == data
+
+
+async def test_publish_refused_before_body_is_read(env, monkeypatch):
+    from litestar import Request
+    tc, _, _ = env
+    reads = []
+    real_stream = Request.stream
+
+    def spy(self):
+        reads.append(1)
+        return real_stream(self)
+    monkeypatch.setattr(Request, "stream", spy)
+    body = b"--x\r\nContent-Disposition: form-data; name=bundle\r\n\r\n" + os.urandom(2000)
+    url = URL.format(scope=BR, type="plan", name="xafs_scan")
+    hdr = {**OPER, "Content-Type": "multipart/form-data; boundary=x"}
+    r = await tc.post(url, headers=hdr, content=body)
+    assert r.status_code == 403, r.text
+    assert reads == []
+    # unknown scope: 404, still without reading the body
+    r = await tc.post(url.replace(BR, "branch:9.9.9"), headers=hdr, content=body)
+    assert r.status_code == 404 and reads == []
+    # a user scope is refused too
+    r = await tc.post(url.replace(BR, "user:alice"), headers=hdr, content=body)
+    assert r.status_code == 422 and reads == []
+
+
+async def test_body_over_cap_has_friendly_text(make_env):
+    tc, _, _ = await make_env(
+        "\n[content]\nmax_bundle_bytes = 1000\nhard_max_bundle_bytes = 2000\n")
+    for data in (os.urandom(5000), os.urandom(200_000)):   # past the hard limit; past the cap
+        r = await publish(tc, ADMIN, data)
+        assert r.status_code == 413
+        assert r.json()["detail"] == "The bundle is larger than this server accepts (0.00191 MB)."
