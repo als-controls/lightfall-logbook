@@ -218,6 +218,11 @@ class ScopesController(Controller):
             "entitled": entitled,
             "tree": nodes,  # every beamline/branch with the caller's role (console binding)
             "facility_label": tree.label,
+            "content_policy": {  # limits clients can check before uploading (not the hard cap)
+                "max_bundle_bytes": cfg.content.max_bundle_bytes,
+                "max_uncompressed_bytes": cfg.content.max_uncompressed_bytes,
+                "max_files": cfg.content.max_files,
+            },
         }
 
     @post("/tree", status_code=201)

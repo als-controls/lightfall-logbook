@@ -89,3 +89,24 @@ async def test_tree_changes_are_audited(env):
     await tc.post(TREE, json={"scope": "beamline:9.9.9", "label": "COSMIC"}, headers=ADMIN)
     audit = (await tc.get("/logbook/scopes/beamline:9.9.9/audit", headers=ADMIN)).json()
     assert [(a["action"], a["actor"]) for a in audit] == [("scope_add", "ada")]
+
+
+async def test_chain_includes_content_policy(env):
+    tc, _ = env
+    body = (await tc.get("/logbook/scopes/chain", headers=ADMIN)).json()
+    assert body["content_policy"] == {
+        "max_bundle_bytes": 52428800,
+        "max_uncompressed_bytes": 209715200,
+        "max_files": 2000,
+    }
+
+
+async def test_chain_content_policy_reflects_config_override(tmp_path, monkeypatch):
+    from tests.scoped_helpers import CONFIG
+    cfg = CONFIG + "\n[content]\nmax_files = 10\nmax_bundle_bytes = 1024\n"
+    async with make_client(tmp_path, monkeypatch, cfg) as (tc, _):
+        body = (await tc.get("/logbook/scopes/chain", headers=ADMIN)).json()
+    assert body["content_policy"]["max_files"] == 10
+    assert body["content_policy"]["max_bundle_bytes"] == 1024
+    assert body["content_policy"]["max_uncompressed_bytes"] == 209715200
+    assert "hard_max_bundle_bytes" not in body["content_policy"]

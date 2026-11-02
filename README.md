@@ -69,6 +69,7 @@ Plans, plugins, agents and skills published to a facility, beamline or branch sc
 who logs in there gets them. Each item `(scope, type, name)` points at its current immutable
 revision; a revision is a zip the client made, stored by sha256. The server never opens a bundle:
 it checks the bytes' sha256 and compressed size and the uploader's declared size and file count.
+`/logbook/scopes/chain` reports `content_policy` (bundle bytes, uncompressed bytes, file count) so clients can check limits before uploading.
 
 | Method | Path | Description |
 |--------|------|-------------|
