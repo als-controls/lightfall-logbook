@@ -10,6 +10,7 @@ from litestar import Litestar, Request, get
 from litestar.di import Provide
 from litestar.middleware.base import DefineMiddleware
 from loguru import logger
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from lightfall_logbook import scoped_models  # noqa: F401  (registers tables)
@@ -50,6 +51,28 @@ async def well_known_lightfall(request: Request, db_session: AsyncSession) -> di
     return await build_bootstrap(db_session, request.app.state.scoped_config.tree.label)
 
 
+_SCHEMA_RACE = ("already exists", "duplicate column")
+
+
+async def create_schema(engine) -> None:
+    """Create missing tables and columns, tolerating another worker doing the same.
+
+    uvicorn starts several workers at once; when a deploy adds a table they all try to
+    create it, and the losers fail with "already exists". Retry once: the second pass
+    sees the winner's tables and has nothing left to do.
+    """
+    for attempt in (1, 2):
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+                await conn.run_sync(ensure_api_key_groups_column)
+            return
+        except OperationalError as e:
+            if attempt == 2 or not any(m in str(e.orig).lower() for m in _SCHEMA_RACE):
+                raise
+            logger.info("Another worker created the schema first ({}); checking again", e.orig)
+
+
 def create_app(
     db_url: str | None = None,
     event_publisher: LogbookEventPublisher | None = None,
@@ -85,9 +108,7 @@ def create_app(
                 "No auth configured: set KEYCLOAK_URL and KEYCLOAK_REALM, or LOGBOOK_DEV_MODE=1 "
                 "for local development. All authenticated requests will be refused."
             )
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-            await conn.run_sync(ensure_api_key_groups_column)
+        await create_schema(engine)
         await seed_tree(session_factory, scoped_config.tree)
         await seed_keys(session_factory, scoped_config.seed)
         moved = await migrate_user_settings(session_factory)
