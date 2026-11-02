@@ -280,7 +280,8 @@ class ContentController(Controller):
             await db_session.rollback()
             raise _conflict()
         add_audit(db_session, scope=scope, key=f"content:{type_}/{name}", action="publish",
-                  old=base, new={"revision": rev.id, "sha256": sha256}, actor=actor,
+                  old=await _audit_rev(db_session, base), new={"revision": rev.id, "sha256": sha256},
+                  actor=actor,
                   agent=rev.agent)
         try:
             await db_session.commit()
@@ -314,7 +315,8 @@ class ContentController(Controller):
             await db_session.rollback()
             raise _conflict()
         add_audit(db_session, scope=scope, key=f"content:{type_}/{name}", action=action,
-                  old=old, new=new, actor=actor, agent=_is_agent(request))
+                  old=await _audit_rev(db_session, old), new=await _audit_rev(db_session, new),
+                  actor=actor, agent=_is_agent(request))
         await db_session.commit()
         await _publish(request, CONTENT_SUBJECT, record)
         return record
@@ -341,6 +343,14 @@ class ContentController(Controller):
             raise _unprocessable(f"revision {data.revision}'s bundle is missing from the store")
         return await self._point(request, db_session, actor, scope, type_, name, item,
                                  rev.id, "restore")
+
+
+async def _audit_rev(db_session: AsyncSession, revision: int | None) -> dict[str, Any] | None:
+    """Audit form of a pointer value: ``{"revision", "sha256"}``, or None when retracted/none."""
+    if revision is None:
+        return None
+    rev = await db_session.get(ContentRevisionRow, revision)
+    return {"revision": revision, "sha256": rev.sha256 if rev is not None else None}
 
 
 def _publish_record(scope: str, type_: str, name: str,

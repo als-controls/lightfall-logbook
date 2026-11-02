@@ -98,3 +98,18 @@ async def test_repeat_retract_and_restore_to_current_are_quiet(make_env):
     assert (await tc.post(f"{ITEM}/retract", headers=MAINT)).status_code == 200
     assert len(pub.events) == events_before
     assert [a["action"] for a in await _audit(tc)] == ["retract", "publish"]
+
+
+async def test_audit_shape_publish_retract_restore(make_env):
+    import hashlib
+    tc, _, _ = await make_env()
+    v1, v2 = make_bundle({"a.py": b"1"}), make_bundle({"a.py": b"2"})
+    s1, s2 = (hashlib.sha256(v).hexdigest() for v in (v1, v2))
+    await publish(tc, MAINT, v1)
+    await publish(tc, MAINT, v2)
+    await tc.post(f"{ITEM}/retract", headers=MAINT)
+    await tc.post(f"{ITEM}/restore", json={"revision": 1}, headers=MAINT)
+    rows = [(a["action"], a["old"], a["new"]) for a in reversed(await _audit(tc))]
+    r1, r2 = {"revision": 1, "sha256": s1}, {"revision": 2, "sha256": s2}
+    assert rows == [("publish", None, r1), ("publish", r1, r2),
+                    ("retract", r2, None), ("restore", None, r1)]

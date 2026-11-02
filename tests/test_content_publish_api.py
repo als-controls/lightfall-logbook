@@ -263,3 +263,24 @@ async def test_refused_publish_leaves_nothing_in_the_store(env):
     assert r.status_code == 422
     store_root = tc.app.state.bundle_store._root
     assert [p for p in store_root.rglob("*") if p.is_file()] == []
+
+
+async def test_concurrent_first_publish(env):
+    """Two first publishes of one new item at once: never a 500, never a second item row.
+
+    In-process SQLite may serialize the requests, so this guards the outcome rules rather
+    than proving a true race: one 201, the other 409 or a 201 with a later revision.
+    """
+    import asyncio
+    tc, _, factory = env
+    a, b = make_bundle({"a.py": b"mine"}), make_bundle({"a.py": b"yours"})
+    ra, rb = await asyncio.gather(publish(tc, MAINT, a), publish(tc, MAINT, b))
+    codes = sorted((ra.status_code, rb.status_code))
+    assert codes in ([201, 201], [201, 409]), (ra.text, rb.text)
+    if codes == [201, 201]:
+        assert sorted((ra.json()["revision"], rb.json()["revision"])) == [1, 2]
+    async with factory() as s:
+        items = (await s.execute(select(ContentItemRow))).scalars().all()
+        assert len(items) == 1
+        revs = (await s.execute(select(ContentRevisionRow.id))).scalars().all()
+        assert items[0].current_revision in revs

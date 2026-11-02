@@ -11,3 +11,5 @@ dist/
 # superpowers specs/plans/scratch: never commit
 .superpowers/
 docs/superpowers/
+content_bundles/
+logbook_images/
