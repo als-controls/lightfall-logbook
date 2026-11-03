@@ -154,6 +154,9 @@ def create_app(
     app.state.image_store = image_store
     app.state.bundle_store = BundleStore(
         Path(os.environ.get("CONTENT_STORAGE_DIR", "./content_bundles")))
+    swept = app.state.bundle_store.sweep_temp()
+    if swept:
+        logger.info("Removed {} stale temp file(s) from the bundle store", swept)
     app.state.logbook_events = event_publisher
     app.state.session_factory = session_factory
     app.state.scoped_config = scoped_config

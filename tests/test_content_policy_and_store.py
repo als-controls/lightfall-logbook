@@ -104,3 +104,40 @@ async def test_interrupted_upload_leaves_no_file(tmp_path):
     with pytest.raises(ConnectionError):
         await store.put_stream(gen(), max_bytes=100)
     assert _leftovers(tmp_path) == []
+
+
+def test_sweep_temp_removes_only_stale_temp_files(tmp_path):
+    import os
+    import time
+
+    store = BundleStore(tmp_path)
+    sha = store.put(b"keep me")
+    shard = tmp_path / sha[:2]
+    old_root, old_shard = tmp_path / "a1b2.tmp", shard / "c3d4.tmp"
+    fresh = tmp_path / "in-flight.tmp"
+    for p in (old_root, old_shard, fresh):
+        p.write_bytes(b"partial")
+    long_ago = time.time() - 2 * 3600
+    for p in (old_root, old_shard):
+        os.utime(p, (long_ago, long_ago))
+
+    assert store.sweep_temp(max_age=3600) == 2
+
+    assert not old_root.exists() and not old_shard.exists()
+    assert fresh.exists()  # may be an upload another worker is still writing
+    assert store.get(sha) == b"keep me"
+
+
+def test_create_app_sweeps_the_bundle_store(tmp_path, monkeypatch):
+    import os
+    import time
+
+    from lightfall_logbook.app import create_app
+
+    stale = tmp_path / "bundles" / "dead.tmp"
+    stale.parent.mkdir()
+    stale.write_bytes(b"x")
+    os.utime(stale, (time.time() - 7200,) * 2)
+    monkeypatch.setenv("CONTENT_STORAGE_DIR", str(tmp_path / "bundles"))
+    create_app()
+    assert not stale.exists()

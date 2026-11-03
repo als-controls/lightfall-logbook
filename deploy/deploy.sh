@@ -40,7 +40,15 @@ if [ -n "$REPO_URL" ]; then
 elif [ -f "$(dirname "$0")/../pyproject.toml" ]; then
     # Deploy from local repo (script is in deploy/)
     SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-    rsync -a --exclude='.venv' --exclude='*.db' --exclude='.env' \
+    # Never copy local data or config over the server's: databases (and their -wal/-shm
+    # and .bak-* siblings), uploaded bundles and images, the scope config, the git repo.
+    rsync -a \
+        --exclude='.venv' --exclude='.env' --exclude='.git' \
+        --exclude='*.db' --exclude='*.db-*' --exclude='*.db.*' \
+        --exclude='content_bundles/' --exclude='logbook_images/' \
+        --exclude='scopes.toml' \
+        --exclude='.superpowers/' --exclude='docs/superpowers/' \
+        --exclude='__pycache__/' --exclude='.pytest_cache/' \
         "$SCRIPT_DIR/" "$APP_DIR/"
 else
     echo "ERROR: No repo URL given and not running from repo. Pass --repo-url or run from the repo."

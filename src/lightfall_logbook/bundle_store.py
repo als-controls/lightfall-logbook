@@ -9,6 +9,7 @@ import hashlib
 import os
 import re
 import tempfile
+import time
 from collections.abc import AsyncIterable, Callable, Iterable
 from pathlib import Path
 
@@ -88,6 +89,23 @@ class BundleStore:
             Path(tmp).unlink(missing_ok=True)
             raise
         return sha256, size
+
+    def sweep_temp(self, *, max_age: float = 3600) -> int:
+        """Delete ``*.tmp`` files older than ``max_age`` seconds; return how many.
+
+        A worker killed mid-upload (SIGKILL, power loss) never runs its cleanup, so its
+        temp file stays. Younger files are left: another worker may still be writing one.
+        """
+        cutoff = time.time() - max_age
+        removed = 0
+        for tmp in [*self._root.glob("*.tmp"), *self._root.glob("*/*.tmp")]:
+            try:
+                if tmp.is_file() and tmp.stat().st_mtime < cutoff:
+                    tmp.unlink()
+                    removed += 1
+            except OSError:
+                continue  # gone already, or in use; next start tries again
+        return removed
 
     def get(self, sha256: str) -> bytes:
         return self._path(sha256).read_bytes()
