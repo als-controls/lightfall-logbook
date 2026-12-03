@@ -1,4 +1,4 @@
-"""Shared content API: plans, plugins, agents and skills published to a scope.
+"""Shared content API: plans, plugins, agents, skills and stories published to a scope.
 
 Bundles are zips the client makes; the server stores and serves their bytes and never
 opens them. Items point at their current immutable revision; retract clears the pointer.
@@ -45,7 +45,7 @@ from lightfall_logbook.scoped_config import ContentPolicy
 from lightfall_logbook.scoped_models import ContentItemRow, ContentRevisionRow
 from lightfall_logbook.scoped_store import _iso, add_audit
 
-CONTENT_TYPES = frozenset({"plan", "plugin", "agent", "skill"})
+CONTENT_TYPES = frozenset({"plan", "plugin", "agent", "skill", "story"})
 CONTENT_SUBJECT = "lightfall.content.changed"
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SOURCE_MAX = 2048  # bytes of JSON
