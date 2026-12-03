@@ -284,3 +284,22 @@ async def test_concurrent_first_publish(env):
         assert len(items) == 1
         revs = (await s.execute(select(ContentRevisionRow.id))).scalars().all()
         assert items[0].current_revision in revs
+
+
+async def test_story_items_publish_list_and_retract(env):
+    tc, _, _ = env
+    data = make_bundle({"check-diode.story.yaml": b"title: Check the diode\nstory: x\n"})
+    r = await publish(tc, MAINT, data, type_="story", name="check-diode")
+    assert r.status_code == 201, r.text
+    assert (r.json()["type"], r.json()["revision"]) == ("story", 1)
+    items = (await tc.get(f"/logbook/scopes/{BR}/content", headers=ALICE)).json()["items"]
+    assert [(i["type"], i["name"]) for i in items] == [("story", "check-diode")]
+    got = await tc.get(URL.format(scope=BR, type="story", name="check-diode") + "/bundle",
+                       headers=ALICE)
+    assert got.content == data
+
+
+async def test_unknown_content_type_is_still_refused(env):
+    tc, _, _ = env
+    r = await publish(tc, MAINT, make_bundle({"x.txt": b"x"}), type_="widget", name="x")
+    assert r.status_code == 422 and "unknown content type" in r.text
